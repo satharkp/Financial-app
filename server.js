@@ -56,8 +56,14 @@ if (require.main === module) {
   const port = process.env.PORT || 4000;
   mongoose.connect(process.env.MONGO_URI).then(() => {
     app.listen(port, () => console.log(`Server running on port ${port}`));
-  }).catch(() => {
-    console.error("Unable to connect to MongoDB");
+  }).catch(error => {
+    // Driver messages can contain connection details. Report only safe diagnostics.
+    const reason = {
+      ENOTFOUND: "DNS could not find the database host. Check the Atlas cluster status and MONGO_URI in .env.local or .env.",
+      EAI_AGAIN: "DNS lookup temporarily failed. Check your connection and retry.",
+      18: "Authentication failed. Check the database credentials in MONGO_URI."
+    }[error.code] || "Check MONGO_URI, network access and the database availability.";
+    console.error("Unable to connect to MongoDB.", reason);
     process.exit(1);
   });
 }
