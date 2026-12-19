@@ -1,21 +1,29 @@
 const jwt = require("jsonwebtoken");
+const { Types } = require("mongoose");
+const User = require("../models/User");
 
-const authMiddleware = (req, res, next) => {
+module.exports = async function authMiddleware(req, res, next) {
+  const token = /^Bearer (\S+)$/.exec(req.headers.authorization || "")?.[1];
+  const unauthorized = () => res.status(401).json({ message: "Invalid or expired token" });
+  if (!token) return unauthorized();
+
+  let claims;
   try {
-    //get header
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith("Bearer ")) {
-      return res.status(401).json({ message: "Access denied. No token." });
-    }
-    const token = authHeader.split(" ")[1];
-    
-    //verify token
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    req.userId = decoded.userId;
-    next();
-  } catch (error) {
-    return res.status(401).json({ message: "Invalid or expired token" });
+    claims = jwt.verify(token, process.env.JWT_SECRET, { algorithms: ["HS256"] });
+  } catch {
+    return unauthorized();
   }
-};
+  if (typeof claims.userId !== "string" || !Types.ObjectId.isValid(claims.userId)) {
+    return unauthorized();
+  }
 
-module.exports = authMiddleware;
+  // Legacy JWTs and pre-upgrade accounts both start at version zero. A reset
+  // increments the stored version, revoking all earlier sessions at once.
+  const user = await User.findById(claims.userId, "sessionVersion");
+  if (!user || (user.sessionVersion ?? 0) !== (claims.sessionVersion ?? 0)) {
+    return unauthorized();
+  }
+
+  req.userId = claims.userId;
+  next();
+};

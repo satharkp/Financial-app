@@ -1,180 +1,126 @@
 const Transaction = require("../models/Transaction");
+const Category = require("../models/Category");
+const { InputError, objectId, parseDate } = require("./validation");
+const { transactionStages, categoryStages } = require("./transactionQueries");
 
+function transactionType(type) {
+  if (!["income", "expense"].includes(type)) throw new InputError("Invalid transaction type");
+  return type;
+}
 
-//for creating
+function money(value) {
+  const amount = typeof value === "string" && /^\d+(\.\d+)?$/.test(value.trim())
+    ? Number(value)
+    : value;
+  if (!Number.isFinite(amount) || amount <= 0 || Number(amount.toFixed(2)) !== amount ||
+      !Number.isSafeInteger(Math.round(amount * 100))) {
+    throw new InputError("Enter a positive amount with at most two decimal places");
+  }
+  return amount;
+}
+
+async function transactionFields(req, creating) {
+  const { type, amount, date, categoryId, note } = req.body ?? {};
+  const fields = {};
+  if (creating || type !== undefined) fields.type = transactionType(type);
+  if (creating || amount !== undefined) fields.amount = money(amount);
+  if (date != null && date !== "") fields.date = parseDate(date, "date");
+  else if (creating) fields.date = new Date();
+
+  if (note !== undefined) {
+    if (typeof note !== "string" || note.length > 2000) {
+      throw new InputError("Note must be text of at most 2000 characters");
+    }
+    fields.note = note.trim();
+  }
+  if (creating || categoryId !== undefined) {
+    fields.categoryId = objectId(categoryId, "category ID");
+    if (!await Category.exists({ _id: fields.categoryId, userId: req.userId })) {
+      throw new InputError("Choose an existing category");
+    }
+  }
+  if (!Object.keys(fields).length) throw new InputError("No transaction fields supplied");
+  return fields;
+}
+
+function transactionKey(req) {
+  return { _id: objectId(req.params.id, "transaction ID"), userId: req.userId };
+}
+
 exports.createTransaction = async (req, res) => {
-  try {
-    const { amount, categoryId, type, note, date } = req.body;
-
-    if (!amount || !categoryId || !type) {
-      return res.status(400).json({
-        message: "Amount, categoryId and type are required"
-      });
-    }
-
-    if (!["income", "expense"].includes(type)) {
-      return res.status(400).json({
-        message: "Invalid transaction type"
-      });
-    }
-
-    const transaction = await Transaction.create({
-      amount,
-      type,
-      categoryId,
-      note,
-      date,
-      userId: req.userId
-    });
-
-    res.status(201).json({
-      message: "Transaction created successfully",
-      transaction
-    });
-
-  } catch (error) {
-    res.status(500).json({ message: "Server error" });
-  }
+  const fields = await transactionFields(req, true);
+  const transaction = await Transaction.create({ ...fields, userId: req.userId });
+  res.status(201).json({ message: "Transaction created successfully", transaction });
 };
 
-
-// GET EXPENSES WITH PAGINATION + FILTERS + SORTING
-exports.getTransactions = async (req, res) => {
-  try {
-    const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 10;
-    const skip = (page - 1) * limit;
-
-    // base filter
-    const filter = { userId: req.userId };
-
-    // filter by category
-    if (req.query.categoryId) {
-      filter.categoryId = req.query.categoryId;
-    }
-
-    // filter by transaction type
-    if (req.query.type && ["income", "expense"].includes(req.query.type)) {
-      filter.type = req.query.type;
-    }
-
-    // filter by date range
-    if (req.query.from || req.query.to) {
-      filter.date = {};
-      if (req.query.from) {
-        const fromDate = new Date(req.query.from);
-        if (isNaN(fromDate.getTime())) {
-          return res.status(400).json({ message: "Invalid 'from' date format" });
-        }
-        filter.date.$gte = fromDate;
-      }
-      if (req.query.to) {
-        const endDate = new Date(req.query.to);
-        if (isNaN(endDate.getTime())) {
-          return res.status(400).json({ message: "Invalid 'to' date format" });
-        }
-        endDate.setHours(23, 59, 59, 999);
-        filter.date.$lte = endDate;
-      }
-    }
-
-    // sorting (SAFE)
-    const sortBy = ["date", "amount"].includes(req.query.sortBy)
-      ? req.query.sortBy
-      : "date";
-
-    const order = req.query.order === "asc" ? 1 : -1;
-
-    const sort = { [sortBy]: order };
-
-    const [expenses, total] = await Promise.all([
-      Transaction.find(filter)
-        .populate("categoryId", "name")
-        .sort(sort)
-        .skip(skip)
-        .limit(limit),
-
-      Transaction.countDocuments(filter)
-    ]);
-
-    res.status(200).json({
-      page,
-      limit,
-      total,
-      totalPages: Math.ceil(total / limit),
-      sortBy,
-      order: order === 1 ? "asc" : "desc",
-      expenses
-    });
-
-  } catch (error) {
-    res.status(500).json({ message: "Server error" });
-  }
-};
-
-//to delete
-exports.deleteTransaction = async (req, res) => {
-  try {
-    const transaction = await Transaction.findOne({
-      _id: req.params.id,
-      userId: req.userId
-    });
-
-    if (!transaction) {
-      return res.status(404).json({
-        message: "Expense not found or not authorized"
-      });
-    }
-
-    await transaction.deleteOne();
-
-    res.status(200).json({
-      message: "Transaction deleted successfully"
-    });
-
-  } catch (error) {
-    res.status(500).json({ message: "Server error" });
-  }
-};
-
-// to update expense
 exports.updateTransaction = async (req, res) => {
-  try {
-    const { amount, categoryId, type, note, date } = req.body;
+  const transaction = await Transaction.findOneAndUpdate(
+    transactionKey(req),
+    { $set: await transactionFields(req, false) },
+    { returnDocument: "after", runValidators: true }
+  );
+  if (!transaction) return res.status(404).json({ message: "Transaction not found" });
+  res.json({ message: "Transaction updated successfully", transaction });
+};
 
-    const transaction = await Transaction.findOne({
-      _id: req.params.id,
-      userId: req.userId
-    });
+exports.deleteTransaction = async (req, res) => {
+  const transaction = await Transaction.findOneAndDelete(transactionKey(req));
+  if (!transaction) return res.status(404).json({ message: "Transaction not found" });
+  res.json({ message: "Transaction deleted successfully" });
+};
 
-    if (!transaction) {
-      return res.status(404).json({
-        message: "Expense not found or not authorized"
-      });
-    }
-
-    if (type) {
-      if (!["income", "expense"].includes(type)) {
-        return res.status(400).json({
-          message: "Invalid transaction type"
-        });
-      }
-      transaction.type = type;
-    }
-
-    if (amount !== undefined) transaction.amount = amount;
-    if (categoryId) transaction.categoryId = categoryId;
-    if (note !== undefined) transaction.note = note;
-    if (date) transaction.date = date;
-
-    await transaction.save();
-
-    res.status(200).json({
-      message: "Transaction updated successfully",
-      transaction
-    });
-
-  } catch (error) {
-    res.status(500).json({ message: "Server error" });
+function positiveInteger(value, name) {
+  if (typeof value !== "string" || !/^\d+$/.test(value) ||
+      !Number.isSafeInteger(Number(value)) || Number(value) < 1) {
+    throw new InputError(`Invalid ${name}`);
   }
+  return Number(value);
+}
+
+exports.getTransactions = async (req, res) => {
+  const { categoryId, type, q = "" } = req.query;
+  const page = positiveInteger(req.query.page ?? "1", "page");
+  const limit = Math.min(positiveInteger(req.query.limit ?? "10", "limit"), 100);
+  const skip = (page - 1) * limit;
+  if (!Number.isSafeInteger(skip)) throw new InputError("Invalid page");
+  const sortBy = req.query.sortBy === "amount" ? "amount" : "date";
+  const order = req.query.order === "asc" ? 1 : -1;
+
+  const filters = {};
+  if (type) filters.type = transactionType(type);
+  if (categoryId) filters.categoryId = objectId(categoryId, "category ID");
+  if (typeof q !== "string" || q.length > 200 || q.includes("\0")) {
+    throw new InputError("Search must be text of at most 200 characters");
+  }
+  if (q.trim()) {
+    const literal = new RegExp(q.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+    const ids = await Category.distinct("_id", { userId: req.userId, name: literal });
+    filters.$or = [{ note: literal }, { categoryId: { $in: ids } }];
+  }
+
+  // Use one snapshot for the count and visible rows. Only join the requested page.
+  const [result] = await Transaction.aggregate([
+    ...transactionStages(req, filters),
+    {
+      $facet: {
+        count: [{ $count: "total" }],
+        expenses: [
+          { $sort: { [sortBy]: order, _id: order } },
+          { $skip: skip },
+          { $limit: limit },
+          ...categoryStages(req.userId)
+        ]
+      }
+    }
+  ]);
+  const total = result.count[0]?.total ?? 0;
+  res.json({
+    page,
+    limit,
+    total,
+    totalPages: Math.ceil(total / limit),
+    sortBy,
+    order: order === 1 ? "asc" : "desc",
+    expenses: result.expenses
+  });
 };

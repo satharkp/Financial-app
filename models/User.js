@@ -17,6 +17,10 @@ const userSchema = new mongoose.Schema(
       type: String,
       required: true
     },
+    sessionVersion: { type: Number, default: 0 },
+    resetTokenHash: { type: String, select: false },
+    resetExpiresAt: { type: Date, select: false },
+    resetRequestedAt: { type: Date, select: false },
     role: {
       type: String,
       enum: ["user", "admin"],
@@ -26,6 +30,7 @@ const userSchema = new mongoose.Schema(
   { timestamps: true, strict: true }
 );
 
-// userSchema.index({ email: 1 });
+// Expiry is checked at consumption. A TTL index here would delete the user.
+userSchema.index({ resetTokenHash: 1 }, { sparse: true, unique: true });
 
 module.exports = mongoose.model("User", userSchema);
